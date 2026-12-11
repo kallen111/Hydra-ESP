@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define LOG_LOCAL_LEVEL ESP_LOG_VERBOSE
 #include "esp_log.h"
@@ -26,6 +27,7 @@
 #include "pcap_serializer.h"
 #include "hccapx_serializer.h"
 #include "attack_eviltwin.h"
+#include "hydra_ssd1306_display.h"
 
 static const char *TAG = "webserver";
 ESP_EVENT_DEFINE_BASE(WEBSERVER_EVENTS);
@@ -351,6 +353,107 @@ static esp_err_t save_settings_post_handler(httpd_req_t *req) {
     return ESP_OK;
 }
 
+static esp_err_t uri_oled_status_handler(httpd_req_t *req) {
+    bool has_anim = false;
+    uint16_t frames = 0;
+    size_t gif_size = 0;
+    hydra_display_get_anim_info(&has_anim, &frames, &gif_size);
+
+    size_t total = 0, used = 0;
+    if (spiffs_mounted) {
+        esp_spiffs_info("storage", &total, &used);
+    }
+    size_t spiffs_free = (total > used) ? (total - used) : 0;
+
+    char json[192];
+    snprintf(json, sizeof(json),
+             "{\"mode\":%d,\"has_gif\":%s,\"frames\":%u,\"gif_size\":%u,\"spiffs_free\":%u}",
+             (int)hydra_display_get_gif_mode(),
+             has_anim ? "true" : "false",
+             (unsigned)frames,
+             (unsigned)gif_size,
+             (unsigned)spiffs_free);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, json);
+}
+
+static esp_err_t uri_oled_mode_handler(httpd_req_t *req) {
+    char buf[32] = {0};
+    int len = req->content_len;
+    if (len <= 0 || len >= (int)sizeof(buf)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid body");
+        return ESP_FAIL;
+    }
+    int r = httpd_req_recv(req, buf, len);
+    if (r <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Read error");
+        return ESP_FAIL;
+    }
+    buf[r] = '\0';
+
+    int mode = -1;
+    char *p = strstr(buf, "mode=");
+    if (p) {
+        mode = atoi(p + 5);
+    } else if (isdigit((unsigned char)buf[0])) {
+        mode = atoi(buf);
+    }
+    if (mode < 0 || mode > OLED_GIF_STANDBY) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid mode");
+        return ESP_FAIL;
+    }
+    hydra_display_set_gif_mode((oled_gif_mode_t)mode);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+static esp_err_t uri_oled_gif_upload_handler(httpd_req_t *req) {
+    if (!spiffs_mounted || req->content_len <= 0 || req->content_len > 250000) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid animation size");
+        return ESP_FAIL;
+    }
+
+    FILE *f = fopen(OLED_ANIM_TMP_PATH, "wb");
+    if (!f) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "SPIFFS open failed");
+        return ESP_FAIL;
+    }
+
+    char chunk[1024];
+    int remaining = req->content_len;
+    bool write_ok = true;
+    while (remaining > 0) {
+        int to_read = remaining < (int)sizeof(chunk) ? remaining : (int)sizeof(chunk);
+        int recv_len = httpd_req_recv(req, chunk, to_read);
+        if (recv_len <= 0) {
+            if (recv_len == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            write_ok = false;
+            break;
+        }
+        if (fwrite(chunk, 1, (size_t)recv_len, f) != (size_t)recv_len) {
+            write_ok = false;
+            break;
+        }
+        remaining -= recv_len;
+    }
+    fclose(f);
+
+    if (!write_ok || !hydra_display_install_anim(OLED_ANIM_TMP_PATH)) {
+        unlink(OLED_ANIM_TMP_PATH);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid or corrupt .anim");
+        return ESP_FAIL;
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+static esp_err_t uri_oled_gif_delete_handler(httpd_req_t *req) {
+    hydra_display_delete_anim();
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
 
 /* ─────────────────────────── URI table ──────────────────────────────────── */
 
@@ -364,6 +467,7 @@ static httpd_uri_t uri_download_pass = { .uri = "/download-pass",    .method = H
 static httpd_uri_t uri_get_log_url   = { .uri = "/get-log-url",      .method = HTTP_GET,  .handler = uri_get_log_url_handler };
 static httpd_uri_t uri_det_status    = { .uri = "/detector/status",  .method = HTTP_GET,  .handler = uri_detector_status_handler };
 static httpd_uri_t uri_evil_status   = { .uri = "/evil-twin-status", .method = HTTP_GET,  .handler = uri_evil_twin_status_handler };
+static httpd_uri_t uri_oled_status   = { .uri = "/oled/status",      .method = HTTP_GET,  .handler = uri_oled_status_handler };
 
 
 static httpd_uri_t uri_icons  = { .uri = "/icons/*",      .method = HTTP_GET, .handler = common_get_handler };
@@ -384,6 +488,9 @@ static httpd_uri_t uri_set_log_url   = { .uri = "/set-log-url",      .method = H
 static httpd_uri_t uri_det_start     = { .uri = "/detector/start",   .method = HTTP_POST, .handler = uri_detector_start_handler };
 static httpd_uri_t uri_det_stop      = { .uri = "/detector/stop",    .method = HTTP_POST, .handler = uri_detector_stop_handler };
 static httpd_uri_t uri_save_settings = { .uri = "/save_settings",    .method = HTTP_POST, .handler = save_settings_post_handler };
+static httpd_uri_t uri_oled_mode     = { .uri = "/oled/mode",        .method = HTTP_POST, .handler = uri_oled_mode_handler };
+static httpd_uri_t uri_oled_gif      = { .uri = "/oled/gif",         .method = HTTP_POST, .handler = uri_oled_gif_upload_handler };
+static httpd_uri_t uri_oled_gif_del  = { .uri = "/oled/gif/delete",  .method = HTTP_POST, .handler = uri_oled_gif_delete_handler };
 
 
 /* ─────────────────────────── Public API ─────────────────────────────────── */
@@ -425,6 +532,7 @@ void webserver_run(void) {
     httpd_register_uri_handler(server, &uri_get_log_url);
     httpd_register_uri_handler(server, &uri_det_status);
     httpd_register_uri_handler(server, &uri_evil_status);
+    httpd_register_uri_handler(server, &uri_oled_status);
 
 
     httpd_register_uri_handler(server, &uri_icons);
@@ -445,8 +553,11 @@ void webserver_run(void) {
     httpd_register_uri_handler(server, &uri_det_start);
     httpd_register_uri_handler(server, &uri_det_stop);
     httpd_register_uri_handler(server, &uri_save_settings);
+    httpd_register_uri_handler(server, &uri_oled_mode);
+    httpd_register_uri_handler(server, &uri_oled_gif);
+    httpd_register_uri_handler(server, &uri_oled_gif_del);
 
-    ESP_LOGI(TAG, "Webserver started — %d handlers registered.", 24);
+    ESP_LOGI(TAG, "Webserver started — %d handlers registered.", 28);
 }
 
 
