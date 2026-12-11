@@ -39,7 +39,8 @@ static const char *TAG = "hydra_display";
 #define ANIM_VERSION        1
 #define ANIM_FRAME_BYTES    ((OLED_WIDTH * OLED_HEIGHT) / 8) /* 1024 bytes */
 #define ANIM_MAX_FRAMES     240
-#define HUD_TICK_MS         120
+#define ANIM_RAM_CACHE_MAX  49152
+#define HUD_TICK_MS         100
 #define SCREENSAVER_IDLE_MS 15000
 
 typedef struct __attribute__((packed)) {
@@ -73,6 +74,7 @@ static bool              anim_available     = false;
 static uint16_t          anim_frame_count   = 0;
 static size_t            anim_file_size     = 0;
 static FILE             *anim_fp            = NULL;
+static uint8_t          *anim_ram_cache     = NULL;
 static uint16_t          anim_cur_frame     = 0;
 static uint8_t           anim_frame_buf[ANIM_FRAME_BYTES];
 
@@ -174,6 +176,10 @@ static void close_anim_locked(void)
         fclose(anim_fp);
         anim_fp = NULL;
     }
+    if (anim_ram_cache) {
+        free(anim_ram_cache);
+        anim_ram_cache = NULL;
+    }
     anim_cur_frame = 0;
 }
 
@@ -186,6 +192,24 @@ static void probe_anim_locked(void)
         anim_available   = true;
         anim_frame_count = frames;
         anim_file_size   = fsize;
+        if (fsize > sizeof(anim_header_t) && fsize <= ANIM_RAM_CACHE_MAX) {
+            size_t payload_sz = fsize - sizeof(anim_header_t);
+            uint8_t *buf = malloc(payload_sz);
+            if (buf) {
+                FILE *f = fopen(OLED_ANIM_PATH, "rb");
+                if (f) {
+                    fseek(f, sizeof(anim_header_t), SEEK_SET);
+                    if (fread(buf, 1, payload_sz, f) == payload_sz) {
+                        anim_ram_cache = buf;
+                    } else {
+                        free(buf);
+                    }
+                    fclose(f);
+                } else {
+                    free(buf);
+                }
+            }
+        }
     } else {
         anim_available   = false;
         anim_frame_count = 0;
@@ -193,7 +217,7 @@ static void probe_anim_locked(void)
     }
 }
 
-/* Read next frame from /spiffs/oled.anim. Returns delay_ms (0 if unavailable). */
+/* Read next frame from RAM cache or /spiffs/oled.anim. Returns delay_ms (0 if unavailable). */
 static uint16_t step_anim_frame(void)
 {
     uint16_t delay_ms = 0;
@@ -206,38 +230,48 @@ static uint16_t step_anim_frame(void)
         return 0;
     }
 
-    if (!anim_fp) {
-        anim_fp = fopen(OLED_ANIM_PATH, "rb");
-        if (!anim_fp) {
-            anim_available = false;
-            xSemaphoreGive(anim_mutex);
-            return 0;
-        }
-        fseek(anim_fp, sizeof(anim_header_t), SEEK_SET);
-        anim_cur_frame = 0;
-    }
-
-    if (anim_cur_frame >= anim_frame_count) {
-        fseek(anim_fp, sizeof(anim_header_t), SEEK_SET);
-        anim_cur_frame = 0;
-    }
-
     uint16_t raw_delay = 100;
-    if (fread(&raw_delay, 1, sizeof(raw_delay), anim_fp) != sizeof(raw_delay) ||
-        fread(anim_frame_buf, 1, ANIM_FRAME_BYTES, anim_fp) != ANIM_FRAME_BYTES) {
-        /* Rewind once on read error */
-        fseek(anim_fp, sizeof(anim_header_t), SEEK_SET);
-        anim_cur_frame = 0;
+
+    if (anim_ram_cache) {
+        if (anim_cur_frame >= anim_frame_count) {
+            anim_cur_frame = 0;
+        }
+        size_t off = (size_t)anim_cur_frame * (sizeof(uint16_t) + ANIM_FRAME_BYTES);
+        memcpy(&raw_delay, anim_ram_cache + off, sizeof(uint16_t));
+        memcpy(anim_frame_buf, anim_ram_cache + off + sizeof(uint16_t), ANIM_FRAME_BYTES);
+    } else {
+        if (!anim_fp) {
+            anim_fp = fopen(OLED_ANIM_PATH, "rb");
+            if (!anim_fp) {
+                anim_available = false;
+                xSemaphoreGive(anim_mutex);
+                return 0;
+            }
+            fseek(anim_fp, sizeof(anim_header_t), SEEK_SET);
+            anim_cur_frame = 0;
+        }
+
+        if (anim_cur_frame >= anim_frame_count) {
+            fseek(anim_fp, sizeof(anim_header_t), SEEK_SET);
+            anim_cur_frame = 0;
+        }
+
         if (fread(&raw_delay, 1, sizeof(raw_delay), anim_fp) != sizeof(raw_delay) ||
             fread(anim_frame_buf, 1, ANIM_FRAME_BYTES, anim_fp) != ANIM_FRAME_BYTES) {
-            close_anim_locked();
-            xSemaphoreGive(anim_mutex);
-            return 0;
+            /* Rewind once on read error */
+            fseek(anim_fp, sizeof(anim_header_t), SEEK_SET);
+            anim_cur_frame = 0;
+            if (fread(&raw_delay, 1, sizeof(raw_delay), anim_fp) != sizeof(raw_delay) ||
+                fread(anim_frame_buf, 1, ANIM_FRAME_BYTES, anim_fp) != ANIM_FRAME_BYTES) {
+                close_anim_locked();
+                xSemaphoreGive(anim_mutex);
+                return 0;
+            }
         }
     }
 
     anim_cur_frame++;
-    if (raw_delay < 30)   raw_delay = 30;
+    if (raw_delay < 16)   raw_delay = 16;
     if (raw_delay > 2000) raw_delay = 2000;
     delay_ms = raw_delay;
 
@@ -468,12 +502,16 @@ static void play_boot_sequence(void)
     if (gif_mode == OLED_GIF_BOOT && anim_available) {
         int64_t end_us = esp_timer_get_time() + 3500000LL;
         while (esp_timer_get_time() < end_us) {
+            int64_t f_start = esp_timer_get_time();
             uint16_t d = step_anim_frame();
             if (d == 0) break;
             u8g2_ClearBuffer(&u8g2);
             u8g2_DrawXBM(&u8g2, 0, 0, OLED_WIDTH, OLED_HEIGHT, anim_frame_buf);
             u8g2_SendBuffer(&u8g2);
-            vTaskDelay(pdMS_TO_TICKS(d));
+            int32_t spent_ms = (int32_t)((esp_timer_get_time() - f_start) / 1000LL);
+            int32_t rem_ms = (int32_t)d - spent_ms;
+            if (rem_ms < 10) rem_ms = 10;
+            vTaskDelay(pdMS_TO_TICKS((uint32_t)rem_ms));
         }
         return;
     }
@@ -507,6 +545,7 @@ static void hydra_display_task(void *pvParameters)
             continue;
         }
 
+        int64_t frame_start_us = esp_timer_get_time();
         uint32_t next_delay_ms = HUD_TICK_MS;
 
         /* 1. Highest priority: active popup */
@@ -596,7 +635,10 @@ static void hydra_display_task(void *pvParameters)
             }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(next_delay_ms));
+        int32_t spent_ms = (int32_t)((esp_timer_get_time() - frame_start_us) / 1000LL);
+        int32_t rem_ms = (int32_t)next_delay_ms - spent_ms;
+        if (rem_ms < 10) rem_ms = 10;
+        vTaskDelay(pdMS_TO_TICKS((uint32_t)rem_ms));
     }
 }
 
@@ -708,11 +750,10 @@ bool hydra_display_install_anim(const char *tmp_path)
         close_anim_locked();
         unlink(OLED_ANIM_PATH);
         if (rename(tmp_path, OLED_ANIM_PATH) == 0) {
-            anim_available   = true;
-            anim_frame_count = frames;
-            anim_file_size   = fsize;
+            probe_anim_locked();
             xSemaphoreGive(anim_mutex);
-            ESP_LOGI(TAG, "Installed OLED anim: %u frames (%u bytes)", frames, (unsigned)fsize);
+            ESP_LOGI(TAG, "Installed OLED anim: %u frames (%u bytes, %s)",
+                     frames, (unsigned)fsize, anim_ram_cache ? "RAM" : "SPIFFS");
             return true;
         }
         unlink(tmp_path);

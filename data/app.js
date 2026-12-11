@@ -1386,7 +1386,7 @@ function decodeGifToFrames(buf) {
 
             frames.push({
                 rgba: sctx.getImageData(0, 0, 128, 64).data,
-                delay: Math.max(40, Math.min(2000, delayMs || 100))
+                delay: Math.max(20, Math.min(2000, delayMs || 100))
             });
 
             if (disposal === 2) {
@@ -1475,7 +1475,7 @@ function reprocessOledGif() {
 
     var off = 12;
     for (var k = 0; k < packedFrames.length; k++) {
-        var d = Math.max(30, Math.min(2000, packedFrames[k].delay));
+        var d = Math.max(20, Math.min(2000, packedFrames[k].delay));
         out[off++] = d & 0xFF;
         out[off++] = (d >> 8) & 0xFF;
         out.set(packedFrames[k].xbm, off);
